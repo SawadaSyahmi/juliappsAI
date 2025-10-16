@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "219033145461",
+    "project_id": "juliaai-dbc05",
+    "storage_bucket": "juliaai-dbc05.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:219033145461:android:66a9341f1e4bda6d86e83c",
+        "android_client_info": {
+          "package_name": "com.example.juliapps"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyAXMJIfzDbSPMwwgiqCPzD05bQEX7vlDmI"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

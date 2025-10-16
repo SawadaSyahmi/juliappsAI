@@ -1,0 +1,367 @@
+// voice_chat_page.dart (or inside main.dart)
+// Requires: stt_service.dart, reply_speech_service.dart
+
+import 'dart:async';
+import 'package:flutter/material.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:video_player/video_player.dart';
+import '../video_player_screen txt/sst_service.dart';
+import '../video_player_screen txt/reply_speech_service.dart';
+
+class VoiceChatPage extends StatefulWidget {
+  const VoiceChatPage({super.key});
+
+  @override
+  State<VoiceChatPage> createState() => _VoiceChatPageState();
+}
+
+class _VoiceChatPageState extends State<VoiceChatPage> {
+  // -------- Config --------
+  static const String convId = 'as';
+  static const String kAssetVideoPath = 'assets/video/video.mp4'; // <— ASSET PATH
+
+  // -------- Services --------
+  final STTService _stt = STTService();                 // Speech -> Text
+  final ReplySpeechService _replySpeech = ReplySpeechService(); // Text -> Speech (replies)
+
+  // -------- UI State --------
+  String _partial = '';
+  bool _isListening = false;
+  bool _autoSend = true;      // auto-send final transcript to Firestore
+  bool _speakReplies = true;  // auto-speak the newest reply
+
+  // -------- Firestore --------
+  final CollectionReference<Map<String, dynamic>> _messagesRef =
+      FirebaseFirestore.instance.collection('messages');
+  final CollectionReference<Map<String, dynamic>> _replyRef =
+      FirebaseFirestore.instance.collection('reply');
+
+  // -------- Programm --------
+  final CollectionReference<Map<String, dynamic>> _programmRef =
+      FirebaseFirestore.instance.collection('programm');
+  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _programmSub;
+  DocumentSnapshot<Map<String, dynamic>>? _queuedProgrammDoc;
+  bool _videoQueuedAfterSpeech = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _setupReplySpeaker();
+    _watchProgrammForPending();
+
+    // If you added registerOnSpeakDone in ReplySpeechService (previous patch)
+    try {
+      _replySpeech.registerOnSpeakDone(() {
+        if (_videoQueuedAfterSpeech) {
+          _videoQueuedAfterSpeech = false;
+          _playQueuedVideoIfAny();
+        }
+      });
+    } catch (_) {
+      // If method not present, fallback delay below still works.
+    }
+  }
+
+  Future<void> _setupReplySpeaker() async {
+    await _replySpeech.init(language: 'en-US', rate: 0.45, pitch: 1.0);
+    _replySpeech.setEnabled(_speakReplies);
+
+    Query<Map<String, dynamic>> query;
+    try {
+      query = _replyRef.orderBy('created_at', descending: true).limit(1);
+    } catch (_) {
+      query = _replyRef.limit(1);
+    }
+    await _replySpeech.startLatest(query, speakOnInitial: false);
+  }
+
+  void _watchProgrammForPending() {
+    _programmSub = _programmRef
+        .where('conv_id', isEqualTo: convId)
+        .where('status', isEqualTo: 'pending')
+        .orderBy('created_at', descending: true)
+        .limit(1)
+        .snapshots()
+        .listen((snap) async {
+      if (snap.docs.isEmpty) return;
+
+      final doc = snap.docs.first;
+      if (_queuedProgrammDoc?.id == doc.id) return;
+
+      _queuedProgrammDoc = doc;
+
+      // Queue to play AFTER TTS finishes. Fallback after 1s if no callback.
+      _videoQueuedAfterSpeech = true;
+      Future.delayed(const Duration(seconds: 1), () {
+        if (_videoQueuedAfterSpeech) {
+          _videoQueuedAfterSpeech = false;
+          _playQueuedVideoIfAny();
+        }
+      });
+    });
+  }
+
+  Future<void> _playQueuedVideoIfAny() async {
+    final doc = _queuedProgrammDoc;
+    if (doc == null) return;
+
+    // Since we use a local asset, we don't need any URL checks.
+    // Immediately mark completed on start.
+    try {
+      await doc.reference.update({
+        'status': 'completed',
+        'started_at': FieldValue.serverTimestamp(),
+      });
+    } catch (_) {}
+
+    if (!mounted) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute(builder: (_) => const _VideoPlayerScreen.asset()),
+    );
+
+    // Mark ended after user closes the player
+    try {
+      await doc.reference.update({'ended_at': FieldValue.serverTimestamp()});
+    } catch (_) {}
+
+    _queuedProgrammDoc = null;
+  }
+
+  // -------- STT Controls --------
+  Future<void> _start() async {
+    try {
+      final ok = await _stt.initialize();
+      if (!ok) {
+        _toast('Speech not available');
+        return;
+      }
+      setState(() => _isListening = true);
+
+      await _stt.startListening(
+        onPartial: (t) => setState(() => _partial = t),
+        onFinal: (t) async {
+          setState(() {
+            _partial = t;
+            _isListening = false;
+          });
+          if (_autoSend) {
+            await _sendTranscript(t);
+          }
+        },
+        // localeId: 'en_US',
+      );
+    } catch (e) {
+      setState(() => _isListening = false);
+      _toast('STT error: $e');
+    }
+  }
+
+  Future<void> _stop() async {
+    await _stt.stopListening();
+    setState(() => _isListening = false);
+  }
+
+  Future<void> _sendTranscript(String text) async {
+    final t = text.trim();
+    if (t.isEmpty) return;
+    try {
+      await _messagesRef.add({
+        'text': t,
+        'status': 'pending',
+        'conv_id': convId,
+        'created_at': FieldValue.serverTimestamp(),
+        'source': 'voice',
+      });
+      _toast('Transcript sent');
+      setState(() => _partial = '');
+    } catch (e) {
+      _toast('Send failed: $e');
+    }
+  }
+
+  void _toast(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  @override
+  void dispose() {
+    _programmSub?.cancel();
+    try {
+      _replySpeech.unregisterOnSpeakDone();
+    } catch (_) {}
+    _replySpeech.dispose();
+    _stt.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Julia • Voice Chat'),
+        actions: [
+          Row(
+            children: [
+              const Text('Speak replies', style: TextStyle(fontSize: 12)),
+              Switch(
+                value: _speakReplies,
+                onChanged: (v) {
+                  setState(() => _speakReplies = v);
+                  _replySpeech.setEnabled(v);
+                  if (!v) _replySpeech.stopSpeaking();
+                },
+              ),
+              const SizedBox(width: 12),
+              const Text('Auto-send', style: TextStyle(fontSize: 12)),
+              Switch(
+                value: _autoSend,
+                onChanged: (v) => setState(() => _autoSend = v),
+              ),
+            ],
+          ),
+          const SizedBox(width: 8),
+        ],
+      ),
+      body: Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24.0),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              AnimatedContainer(
+                duration: const Duration(milliseconds: 400),
+                curve: Curves.easeOut,
+                width: _isListening ? 220 : 180,
+                height: _isListening ? 220 : 180,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  boxShadow: [
+                    BoxShadow(
+                      color: scheme.primary.withOpacity(_isListening ? 0.45 : 0.15),
+                      blurRadius: _isListening ? 40 : 16,
+                      spreadRadius: _isListening ? 8 : 2,
+                    ),
+                  ],
+                  gradient: RadialGradient(
+                    colors: [
+                      scheme.primary.withOpacity(0.15),
+                      scheme.primaryContainer.withOpacity(0.35),
+                    ],
+                  ),
+                ),
+                child: Icon(
+                  _isListening ? Icons.mic_rounded : Icons.mic_none_rounded,
+                  size: 84,
+                  color: scheme.primary,
+                ),
+              ),
+              const SizedBox(height: 20),
+              Text(
+                _isListening ? 'Listening… speak now' : 'Tap to start voice chat',
+                style: TextStyle(fontSize: 16, color: scheme.onSurfaceVariant),
+              ),
+              const SizedBox(height: 16),
+
+              if (_partial.isNotEmpty)
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 520),
+                  child: Card(
+                    child: Padding(
+                      padding: const EdgeInsets.all(12.0),
+                      child: Text(
+                        _partial,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(fontSize: 16),
+                      ),
+                    ),
+                  ),
+                ),
+
+              const SizedBox(height: 18),
+              FilledButton.icon(
+                icon: Icon(_isListening ? Icons.stop_rounded : Icons.play_arrow_rounded),
+                label: Text(_isListening ? 'Stop' : 'Start'),
+                onPressed: () => _isListening ? _stop() : _start(),
+              ),
+
+              if (_partial.isNotEmpty && !_autoSend) ...[
+                const SizedBox(height: 10),
+                OutlinedButton.icon(
+                  icon: const Icon(Icons.send),
+                  label: const Text('Send Transcript'),
+                  onPressed: () => _sendTranscript(_partial),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// ---- Inline video player widget (loads from assets) ----
+class _VideoPlayerScreen extends StatefulWidget {
+  final String? url; // kept for extensibility, unused for asset mode
+  final bool useAsset;
+  const _VideoPlayerScreen._({this.url, required this.useAsset});
+
+  // Named ctor for asset playback
+  const _VideoPlayerScreen.asset() : this._(url: null, useAsset: true);
+
+  @override
+  State<_VideoPlayerScreen> createState() => _VideoPlayerScreenState();
+}
+
+class _VideoPlayerScreenState extends State<_VideoPlayerScreen> {
+  late final VideoPlayerController _controller;
+  bool _ready = false;
+
+  @override
+  void initState() {
+    super.initState();
+    // Always use asset for this build
+    _controller = VideoPlayerController.asset(_VoiceChatPageState.kAssetVideoPath)
+      ..initialize().then((_) {
+        if (!mounted) return;
+        setState(() => _ready = true);
+        _controller.play();
+      });
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: Colors.black,
+      appBar: AppBar(backgroundColor: Colors.black, foregroundColor: Colors.white),
+      body: Center(
+        child: _ready
+            ? AspectRatio(
+                aspectRatio: _controller.value.aspectRatio,
+                child: VideoPlayer(_controller),
+              )
+            : const CircularProgressIndicator(),
+      ),
+      floatingActionButton: _ready
+          ? FloatingActionButton(
+              onPressed: () {
+                setState(() {
+                  _controller.value.isPlaying ? _controller.pause() : _controller.play();
+                });
+              },
+              child: Icon(_controller.value.isPlaying ? Icons.pause : Icons.play_arrow),
+            )
+          : null,
+    );
+  }
+}
+A

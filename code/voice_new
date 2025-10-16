@@ -1,0 +1,305 @@
+// voice_chatpage.dart
+// Requires: sst_service.dart, reply_speech_service.dart
+// New: program_trigger_service.dart, video_player_screen.dart, video_player package
+
+import 'package:flutter/material.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
+
+import 'sst_service.dart';
+import 'reply_speech_service.dart';
+
+// NEW
+import 'program_trigger_service.dart';
+import 'video_player_screen.dart';
+
+class VoiceChatPage extends StatefulWidget {
+  const VoiceChatPage({super.key});
+
+  @override
+  State<VoiceChatPage> createState() => _VoiceChatPageState();
+}
+
+class _VoiceChatPageState extends State<VoiceChatPage> {
+  // -------- Config --------
+  static const String convId = 'as';
+
+  // -------- Services --------
+  final STTService _stt = STTService();                         // Speech -> Text
+  final ReplySpeechService _replySpeech = ReplySpeechService(); // Text -> Speech (replies)
+  final ProgramTriggerService _program = ProgramTriggerService(); // NEW: Programm watcher
+
+  // -------- UI State --------
+  String _partial = '';
+  bool _isListening = false;
+  bool _autoSend = true;      // auto-send final transcript to Firestore
+  bool _speakReplies = true;  // auto-speak the newest reply
+
+  // -------- Firestore --------
+  final CollectionReference<Map<String, dynamic>> _messagesRef =
+      FirebaseFirestore.instance.collection('messages');
+  final CollectionReference<Map<String, dynamic>> _replyRef =
+      FirebaseFirestore.instance.collection('reply');
+
+  @override
+  void initState() {
+    super.initState();
+    _setupReplySpeaker();
+    _setupProgramWatcher(); // NEW
+  }
+
+  Future<void> _setupReplySpeaker() async {
+    // Choose voice: 'en-US', 'en-GB', 'ms-MY', etc.
+    await _replySpeech.init(language: 'en-US', rate: 1.45, pitch: 1.0);
+    _replySpeech.setEnabled(_speakReplies);
+
+    // Speak ONLY the most recent reply based on created_at
+    // Assumes each reply doc has { text: string, created_at: serverTimestamp }
+    Query<Map<String, dynamic>> query;
+    try {
+      query = _replyRef.orderBy('created_at', descending: true).limit(1);
+    } catch (_) {
+      query = _replyRef.limit(1);
+    }
+
+    // Skip the initial historical item; only speak on NEW updates.
+    await _replySpeech.startLatest(query, speakOnInitial: false);
+  }
+
+  // NEW: Watch 'programm' for video==true & status=='pending'
+  Future<void> _setupProgramWatcher() async {
+    // NOTE: If Firestore asks for an index, create it or remove orderBy/limit temporarily.
+    final programmQuery = FirebaseFirestore.instance
+        .collection('programm')
+        .where('video', isEqualTo: true)
+        .where('status', isEqualTo: 'pending');
+        //.orderBy('created_at', descending: true)
+        //.limit(1);
+
+    await _program.startLatest(
+      programmQuery,
+      triggerOnInitial: true, // fire if a pending doc already exists
+      onVideoTrigger: (doc) async {
+        if (!mounted) return;
+        await Navigator.of(context).push(
+          MaterialPageRoute(
+            builder: (_) => VideoPlayerScreen(
+              assetPath: 'assets/video/video.mp4',
+              programDocRef: doc.reference, // marks completed when playback starts
+              autoPopWhenFinished: true,
+            ),
+            fullscreenDialog: true,
+          ),
+        );
+      },
+    );
+  }
+
+  // -------- STT Controls (core) --------
+  Future<void> _startListening() async {
+    try {
+      final ok = await _stt.initialize();
+      if (!ok) {
+        _toast('Speech not available');
+        return;
+      }
+      if (mounted) setState(() => _isListening = true);
+
+      await _stt.startListening(
+        onPartial: (t) {
+          if (!mounted) return;
+          setState(() => _partial = t);
+        },
+        onFinal: (t) async {
+          if (!mounted) return;
+          setState(() {
+            _partial = t;
+            _isListening = false;
+          });
+          if (_autoSend) {
+            await _sendTranscript(t);
+          }
+        },
+        // localeId: 'en_US', // uncomment to force a locale
+      );
+    } catch (e) {
+      if (mounted) setState(() => _isListening = false);
+      _toast('STT error: $e');
+    }
+  }
+
+  Future<void> _stopListening() async {
+    await _stt.stopListening();
+    if (mounted) setState(() => _isListening = false);
+  }
+
+  // -------- Push-to-talk (hold to speak) handlers --------
+  Future<void> _onHoldStart() async {
+    if (_isListening) return;
+    // Clear previous partial if not auto-sending
+    if (!_autoSend && _partial.isNotEmpty) {
+      setState(() => _partial = '');
+    }
+    await _startListening();
+  }
+
+  Future<void> _onHoldEnd() async {
+    if (!_isListening) return;
+    // Stop listening; if STT doesn't deliver onFinal fast enough,
+    // we still ensure auto-send fallback here.
+    await _stopListening();
+
+    if (_autoSend) {
+      final t = _partial.trim();
+      if (t.isNotEmpty) {
+        await _sendTranscript(t);
+      }
+    }
+  }
+
+  Future<void> _onHoldCancel() async {
+    // User dragged finger away / gesture canceled
+    if (_isListening) {
+      await _stopListening();
+    }
+  }
+
+  Future<void> _sendTranscript(String text) async {
+    final t = text.trim();
+    if (t.isEmpty) return;
+    try {
+      await _messagesRef.add({
+        'text': t,
+        'status': 'pending',
+        'conv_id': convId,
+        'created_at': FieldValue.serverTimestamp(),
+        'source': 'voice',
+      });
+      _toast('Transcript sent');
+      if (mounted) setState(() => _partial = '');
+    } catch (e) {
+      _toast('Send failed: $e');
+    }
+  }
+
+  void _toast(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  @override
+  void dispose() {
+    _replySpeech.dispose();
+    _stt.dispose();
+    _program.dispose(); // NEW
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Julia • Voice Chat'),
+        actions: [
+          Row(
+            children: [
+              const Text('Speak replies', style: TextStyle(fontSize: 12)),
+              Switch(
+                value: _speakReplies,
+                onChanged: (v) {
+                  setState(() => _speakReplies = v);
+                  _replySpeech.setEnabled(v);
+                  if (!v) _replySpeech.stopSpeaking();
+                },
+              ),
+              const SizedBox(width: 12),
+              const Text('Auto-send', style: TextStyle(fontSize: 12)),
+              Switch(
+                value: _autoSend,
+                onChanged: (v) => setState(() => _autoSend = v),
+              ),
+            ],
+          ),
+          const SizedBox(width: 8),
+        ],
+      ),
+      body: Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24.0),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              // ------- PRESS & HOLD MIC -------
+              GestureDetector(
+                onTapDown: (_) => _onHoldStart(),   // start immediately on press
+                onTapUp:   (_) => _onHoldEnd(),     // stop & (maybe) send on release
+                onTapCancel: _onHoldCancel,         // stop on cancel
+                behavior: HitTestBehavior.opaque,
+                child: AnimatedContainer(
+                  duration: const Duration(milliseconds: 220),
+                  curve: Curves.easeOut,
+                  width: _isListening ? 220 : 180,
+                  height: _isListening ? 220 : 180,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    boxShadow: [
+                      BoxShadow(
+                        color: scheme.primary.withOpacity(_isListening ? 0.45 : 0.15),
+                        blurRadius: _isListening ? 40 : 16,
+                        spreadRadius: _isListening ? 8 : 2,
+                      ),
+                    ],
+                    gradient: RadialGradient(
+                      colors: [
+                        scheme.primary.withOpacity(0.18),
+                        scheme.primaryContainer.withOpacity(0.42),
+                      ],
+                    ),
+                  ),
+                  child: Icon(
+                    _isListening ? Icons.mic_rounded : Icons.mic_none_rounded,
+                    size: 84,
+                    color: scheme.primary,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 20),
+              Text(
+                _isListening ? 'Listening… release to send' : 'Hold to speak',
+                style: TextStyle(fontSize: 16, color: scheme.onSurfaceVariant),
+              ),
+              const SizedBox(height: 16),
+
+              if (_partial.isNotEmpty)
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 520),
+                  child: Card(
+                    child: Padding(
+                      padding: const EdgeInsets.all(12.0),
+                      child: Text(
+                        _partial,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(fontSize: 16),
+                      ),
+                    ),
+                  ),
+                ),
+
+              const SizedBox(height: 18),
+
+              // When Auto-send is OFF, allow manual submission after releasing
+              if (_partial.isNotEmpty && !_autoSend) ...[
+                OutlinedButton.icon(
+                  icon: const Icon(Icons.send),
+                  label: const Text('Send Transcript'),
+                  onPressed: () => _sendTranscript(_partial),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}

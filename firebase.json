@@ -1,0 +1,39 @@
+{
+  "flutter": {
+    "platforms": {
+      "android": {
+        "default": {
+          "projectId": "juliaai-dbc05",
+          "appId": "1:219033145461:android:66a9341f1e4bda6d86e83c",
+          "fileOutput": "android/app/google-services.json"
+        }
+      },
+      "dart": {
+        "lib/firebase_options.dart": {
+          "projectId": "juliaai-dbc05",
+          "configurations": {
+            "android": "1:219033145461:android:66a9341f1e4bda6d86e83c",
+            "ios": "1:219033145461:ios:a2c60e6fa18dfd6486e83c",
+            "macos": "1:219033145461:ios:a2c60e6fa18dfd6486e83c",
+            "web": "1:219033145461:web:bf4a1cbb085603d686e83c",
+            "windows": "1:219033145461:web:5ae242b57be0020a86e83c"
+          }
+        }
+      }
+    }
+  },
+  "hosting": {
+    "public": "build/web",
+    "ignore": [
+      "firebase.json",
+      "**/.*",
+      "**/node_modules/**"
+    ],
+    "rewrites": [
+      {
+        "source": "**",
+        "destination": "/index.html"
+      }
+    ]
+  }
+}
