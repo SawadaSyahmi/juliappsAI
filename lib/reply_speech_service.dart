@@ -21,9 +21,9 @@ class ReplySpeechService {
 
   Future<void> init({
     String language = 'en-US',
-    double rate = 1.85,
-    double pitch = 1.0,
-    double volume = 1.0,
+    double rate = 2.85,
+    double pitch = 2.0,
+    double volume = 3.0,
   }) async {
     await _tts.setLanguage(language);
     await _tts.setSpeechRate(rate);
@@ -121,87 +121,131 @@ class ReplySpeechService {
   ///
   /// Usage:
   ///   ReplySpeechService().watchProgramm(context);
-  void watchProgramm(
-    BuildContext context, {
-    String assetPath = 'assets/video/video.mp4',
-  }) {
-    _programmSub?.cancel();
+void _log(Object msg) {
+  // Swap with your logger (print, debugPrint, or a Toast/SnackBar)
+  // Using debugPrint avoids truncation for long lines.
+  debugPrint('[ReplySpeechService] $msg');
+}
 
-    final query = FirebaseFirestore.instance
-        .collection('programm')
-        .where('status', isEqualTo: 'pending')
-        .where('video', isEqualTo: true)
-        .limit(1);
+void watchProgramm(
+  BuildContext context, {
+  String assetPath = 'assets/video/video.mp4',
+}) {
+  // Cancel any existing watcher
+  _programmSub?.cancel();
+  bool _fired = false; // one-shot guard to avoid double triggers
 
-    _programmSub = query.snapshots().listen((snap) async {
+  final query = FirebaseFirestore.instance
+      .collection('programm')
+      .where('status', isEqualTo: 'pending')
+      .where('video', isEqualTo: true)
+      .limit(1);
+
+  _log('Starting programm watcher…');
+
+  _programmSub = query.snapshots().listen(
+    (snap) async {
+      _log('Snapshot received: ${snap.docs.length} doc(s)');
+      if (_fired) return;
       if (snap.docs.isEmpty) return;
 
       final doc = snap.docs.first;
       final data = doc.data();
-
       final status = (data['status'] ?? '').toString().toLowerCase();
-      final video = data['video'] == true;
+      final videoFlag = data['video'] == true;
 
-      if (status == 'pending' && video) {
+      _log('Doc ${doc.id} — status=$status, video=$videoFlag');
+
+      if (status == 'pending' && videoFlag) {
+        _fired = true; // guard
         // Stop watching to prevent duplicate triggers
-        _programmSub?.cancel();
+        await _programmSub?.cancel();
         _programmSub = null;
 
-        // Play video (await until playback has at least started)
-        final started = await _playAssetVideoDialog(context, assetPath);
+        // Ensure UI is ready (in case this fired right at initState)
+        WidgetsBinding.instance.addPostFrameCallback((_) async {
+          final started = await _playAssetVideoDialog(context, assetPath);
 
-        // If playback started, mark as completed right away
-        if (started) {
-          await doc.reference.update({
-            'status': 'completed',
-            'started_at': FieldValue.serverTimestamp(),
-          });
+          _log('Video started=$started, updating Firestore…');
+          if (started) {
+            try {
+              await doc.reference.update({
+                'status': 'completed',
+                'started_at': FieldValue.serverTimestamp(),
+              });
+              _log('Firestore updated to completed.');
+            } catch (e) {
+              _log('Failed to update Firestore: $e');
+              // Optionally: show a SnackBar
+              if (context.mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text('Failed to update status.')),
+                );
+              }
+            }
+          } else {
+            _log('Playback did not start; keeping status as-is.');
+          }
+        });
+      }
+    },
+    onError: (e, st) {
+      _log('Firestore stream error: $e');
+      // Helpful hint for index issues:
+      if (e.toString().contains('FAILED_PRECONDITION')) {
+        _log('This query likely needs a composite index on (status, video). Create it in Firestore console.');
+        if (context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Firestore index needed for programm watcher. Check logs.'),
+            ),
+          );
         }
-
-        // Optionally resume watching if further triggers are expected:
-        // watchProgramm(context, assetPath: assetPath);
       }
-    });
-  }
+    },
+    cancelOnError: false,
+  );
+}
 
-  /// Stop watching `programm`.
-  void stopWatchingProgramm() {
-    _programmSub?.cancel();
-    _programmSub = null;
-  }
+Future<bool> _playAssetVideoDialog(BuildContext context, String assetPath) async {
+  _log('Initializing VideoPlayerController for $assetPath');
+  final controller = VideoPlayerController.asset(assetPath);
 
-  /// Opens a dialog that autoplays a video asset. Returns true once playback has started.
-  Future<bool> _playAssetVideoDialog(BuildContext context, String assetPath) async {
-    final controller = VideoPlayerController.asset(assetPath);
+  try {
+    await controller.initialize();
+    await controller.setLooping(false);
 
-    try {
-      await controller.initialize();
-      await controller.setLooping(false);
+    // Try to start playback
+    await controller.play();
+    bool playbackStarted = controller.value.isPlaying;
+    _log('Controller initialized. isPlaying=$playbackStarted, duration=${controller.value.duration}');
 
-      // Start playback first; if this succeeds, we consider "started"
-      await controller.play();
-      bool playbackStarted = controller.value.isPlaying;
-
-      // Show a simple dialog with the player; user can close anytime.
-      if (context.mounted) {
-        await showDialog<void>(
-          context: context,
-          barrierDismissible: true,
-          builder: (_) {
-            return _VideoPlayerDialog(controller: controller);
-          },
-        );
-      }
-
-      await controller.dispose();
-      return playbackStarted;
-    } catch (e) {
-      try {
-        await controller.dispose();
-      } catch (_) {}
-      return false;
+    if (context.mounted) {
+      await showDialog<void>(
+        context: context,
+        barrierDismissible: true,
+        builder: (_) => _VideoPlayerDialog(controller: controller),
+      );
+    } else {
+      _log('Context not mounted; skipping dialog.');
     }
+
+    await controller.dispose();
+    return playbackStarted;
+  } catch (e, st) {
+    _log('Video failed to initialize/play: $e\n$st');
+    try {
+      await controller.dispose();
+    } catch (_) {}
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Video error: $e')),
+      );
+    }
+    return false;
   }
+}
+
 
   void dispose() {
     _sub?.cancel();
